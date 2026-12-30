@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Tournament Timing API poller (stdlib only).
 
-Usage: python timing_poll.py http://SERVER_IP:56102 ROOM_KEY API_KEY [interval_seconds]
+Usage: python timing_poll.py http://SERVER_IP:56102 ROOM_KEY API_KEY [interval_seconds] [--live]
 
 Keeps a complete local copy of the room's lap history in memory and prints the full
 leaderboard to the console every time new laps arrive. Handles epoch changes / resync /
-rate limiting exactly as the README recommends.
+rate limiting exactly as the README recommends. With --live it also prints the running order
+with live sector times, and every driver who leaves the room.
 """
 import http.client
 import json
@@ -17,10 +18,12 @@ import urllib.request
 
 
 class TimingPoller:
-    def __init__(self, base, room_key, api_key):
+    def __init__(self, base, room_key, api_key, live=False):
         self.base = base.rstrip("/")
         self.room = urllib.parse.quote(room_key, safe="")
         self.api_key = api_key
+        self.want_live = live
+        self.live = None    # latest "live" object, None if not requested or not supported
         self.epoch = None
         self.cursor = None
         self.room_info = None
@@ -53,13 +56,14 @@ class TimingPoller:
             cur["entries"].extend(entries)
 
     def snapshot(self):
-        status, data, headers = self._get(f"/v1/rooms/{self.room}/snapshot")
+        status, data, headers = self._get(f"/v1/rooms/{self.room}/snapshot" + ("?live=1" if self.want_live else ""))
         if status != 200:
             return status, data, headers
         self.players = {}
         self.epoch = data["epoch"]
         self.cursor = data["seq"]
         self.room_info = data.get("room")
+        self.live = data.get("live")
         self._apply(data["players"])
         return status, data, headers
 
@@ -67,9 +71,11 @@ class TimingPoller:
         if self.cursor is None:
             status, data, headers = self.snapshot()
             return status, data, headers, "snapshot", 0
-        status, data, headers = self._get(f"/v1/rooms/{self.room}/laps?epoch={self.epoch}&since={self.cursor}")
+        status, data, headers = self._get(f"/v1/rooms/{self.room}/laps?epoch={self.epoch}&since={self.cursor}"
+                                          + ("&live=1" if self.want_live else ""))
         new_laps = 0
         if status == 200:
+            self.live = data.get("live")
             if data.get("resync"):
                 self.cursor = None
                 return status, data, headers, "resync", 0
@@ -120,19 +126,53 @@ def print_standings(poller):
     print()
 
 
+def running_order(live):
+    """Most laps first, then most gates on the current lap, then whoever passed that gate first."""
+    def key(d):
+        lap = d.get("lap") or {}
+        return -d["laps"], -lap.get("gate", 0), lap.get("gateAt", 0)
+    return sorted(live["drivers"], key=key)
+
+
+class LivePrinter:
+    def __init__(self):
+        self.last_drivers = None
+        self.seen_departures = set()
+
+    def update(self, live):
+        for d in live["departures"]:
+            if (d["id"], d["at"]) not in self.seen_departures:
+                self.seen_departures.add((d["id"], d["at"]))
+                print(f"LEFT {d['name']}: {d['reason']}")
+        if live["drivers"] == self.last_drivers:
+            return
+        self.last_drivers = live["drivers"]
+        print("--- running order ---")
+        for i, d in enumerate(running_order(live), 1):
+            lap = d.get("lap")
+            where = f"gate {lap['gate']}/{lap['gateCount'] or '?'} sectors {fmt_sectors(lap)}" if lap else "not on a lap"
+            print(f"{i:>2} {d['name'][:16]:<16} laps {d['laps']:>3}  {where}{'  (app in background)' if d['background'] else ''}")
+
+
 def main():
+    want_live = "--live" in sys.argv
+    if want_live:
+        sys.argv.remove("--live")
     if len(sys.argv) < 4:
         print(__doc__)
         sys.exit(2)
     base, room_key, api_key = sys.argv[1:4]
     interval = float(sys.argv[4]) if len(sys.argv) > 4 else 2.0
-    poller = TimingPoller(base, room_key, api_key)
+    poller = TimingPoller(base, room_key, api_key, want_live)
+    live_printer = LivePrinter()
     while True:
         status, data, headers, kind, new_laps = poller.poll_once()
         if status == 200 and kind == "resync":
             print("resync requested -> refetching snapshot")
             continue
         elif status == 200:
+            if poller.live:
+                live_printer.update(poller.live)
             if kind == "snapshot" or new_laps > 0:
                 what = f"{new_laps} new laps" if kind == "laps" else f"{len(poller.players)} players"
                 print(f"{time.strftime('%H:%M:%S')} {kind}: {what} -> full standings:")
